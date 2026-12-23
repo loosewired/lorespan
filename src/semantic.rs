@@ -119,12 +119,11 @@ pub(super) fn similar_sources(
     let mut scores = Vec::new();
     for row in rows {
         let (id, encoded) = row.map_err(storage_error)?;
+        let (components, _) = encoded.as_chunks::<4>();
         let score: f32 = values
             .iter()
-            .zip(encoded.chunks_exact(4))
-            .map(|(value, bytes)| {
-                value * f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-            })
+            .zip(components)
+            .map(|(value, bytes)| value * f32::from_le_bytes(*bytes))
             .sum();
         if score >= 0.35 {
             scores.push((id, score));
