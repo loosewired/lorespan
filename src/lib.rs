@@ -5,11 +5,29 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 mod briefing;
+mod capture;
+mod claims;
+mod envelope;
 mod forgetting;
+mod identity;
+mod retention;
+mod semantic;
 mod triggers;
 pub use briefing::{BriefingConsumer, BriefingDisclosure, BriefingSource, Sensitivity};
+pub use capture::{
+    ActiveThread, CaptureAdmission, CaptureInput, CapturedSource, EntityCandidate, ExtractedClaim,
+    ExtractedValue, SourceContext, SourceKind, ThreadMessage,
+};
+pub use claims::{
+    ClaimProvenance, ClaimValue, KindDefinition, PropertyDefinition, Qualifier, TypedClaim,
+    ValueKind,
+};
+pub use envelope::{MemoryTime, SourceDetails, TimePrecision};
 pub use forgetting::{ForgetReceipt, ForgetTarget};
-pub use triggers::{ReadyReminder, ReminderTrigger};
+pub use identity::IdentityLink;
+pub use retention::Retention;
+pub use semantic::QueryEmbedding;
+pub use triggers::{ReadyReminder, ReminderTrigger, SavedReminder};
 
 uniffi::setup_scaffolding!();
 
@@ -18,6 +36,7 @@ pub enum MemoryError {
     InvalidInput(String),
     NotFound(String),
     Storage(String),
+    AdmissionBlocked,
 }
 
 impl fmt::Display for MemoryError {
@@ -26,6 +45,7 @@ impl fmt::Display for MemoryError {
             Self::InvalidInput(message) => write!(formatter, "invalid input: {message}"),
             Self::NotFound(message) => write!(formatter, "not found: {message}"),
             Self::Storage(message) => write!(formatter, "storage error: {message}"),
+            Self::AdmissionBlocked => write!(formatter, "automatic memory capture was blocked"),
         }
     }
 }
@@ -155,100 +175,19 @@ impl MemoryStore {
     }
 
     pub fn record_entity(&self, kind: String, name: String) -> Result<String, MemoryError> {
-        validate_text("kind", &kind, 128)?;
-        validate_text("name", &name, 512)?;
-
         let mut connection = self.lock()?;
         let transaction = connection.transaction().map_err(storage_error)?;
-        let id = uuid_v7(&transaction)?;
-        let recorded_at_ms = now_ms()?;
-
-        transaction
-            .execute(
-                "INSERT INTO entities (id, kind, name, recorded_at_ms)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![id, kind, name, recorded_at_ms],
-            )
-            .map_err(storage_error)?;
-        transaction
-            .execute(
-                "INSERT INTO memory_search (record_id, record_kind, content)
-                 VALUES (?1, 'entity', ?2)",
-                params![id, name],
-            )
-            .map_err(storage_error)?;
+        let id = insert_entity(&transaction, &kind, &name)?;
         transaction.commit().map_err(storage_error)?;
 
         Ok(id)
     }
 
     pub fn assert_statement(&self, input: StatementInput) -> Result<String, MemoryError> {
-        validate_text("property", &input.property, 256)?;
-        if input.value_text.is_some() == input.value_entity_id.is_some() {
-            return Err(MemoryError::InvalidInput(
-                "provide exactly one of value_text or value_entity_id".into(),
-            ));
-        }
-        if let Some(value) = &input.value_text {
-            validate_text("value_text", value, 1_000_000)?;
-        }
-        if !input.confidence.is_finite() || !(0.0..=1.0).contains(&input.confidence) {
-            return Err(MemoryError::InvalidInput(
-                "confidence must be between 0 and 1".into(),
-            ));
-        }
-
         let mut connection = self.lock()?;
         let transaction = connection.transaction().map_err(storage_error)?;
-        require_id(&transaction, "entities", &input.subject_id)?;
-        require_id(&transaction, "sources", &input.source_id)?;
-        if let Some(entity_id) = &input.value_entity_id {
-            require_id(&transaction, "entities", entity_id)?;
-        }
-
-        let id = uuid_v7(&transaction)?;
-        let recorded_at_ms = now_ms()?;
-        transaction
-            .execute(
-                "INSERT INTO statements
-                    (id, subject_id, property, value_text, value_entity_id, source_id,
-                     confidence, recorded_at_ms, valid_from_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    id,
-                    input.subject_id,
-                    input.property,
-                    input.value_text,
-                    input.value_entity_id,
-                    input.source_id,
-                    input.confidence,
-                    recorded_at_ms,
-                    input.valid_from_ms
-                ],
-            )
-            .map_err(storage_error)?;
-        transaction
-            .execute(
-                "INSERT INTO statement_evidence (statement_id, source_id) VALUES (?1, ?2)",
-                params![id, input.source_id],
-            )
-            .map_err(storage_error)?;
-        let indexed_content = statement_search_text(
-            &transaction,
-            &input.subject_id,
-            &input.property,
-            input.value_text.as_deref(),
-            input.value_entity_id.as_deref(),
-        )?;
-        transaction
-            .execute(
-                "INSERT INTO memory_search (record_id, record_kind, content)
-                 VALUES (?1, 'statement', ?2)",
-                params![id, indexed_content],
-            )
-            .map_err(storage_error)?;
+        let id = insert_statement(&transaction, input)?;
         transaction.commit().map_err(storage_error)?;
-
         Ok(id)
     }
 
@@ -272,45 +211,204 @@ impl MemoryStore {
             .map_err(storage_error)?;
         transaction.commit().map_err(storage_error)
     }
+}
 
+fn insert_entity(
+    transaction: &Transaction<'_>,
+    kind: &str,
+    name: &str,
+) -> Result<String, MemoryError> {
+    validate_text("kind", kind, 128)?;
+    validate_text("name", name, 512)?;
+    let id = uuid_v7(transaction)?;
+    transaction
+        .execute(
+            "INSERT INTO entities (id, kind, name, recorded_at_ms) VALUES (?1, ?2, ?3, ?4)",
+            params![id, kind, name, now_ms()?],
+        )
+        .map_err(storage_error)?;
+    transaction
+        .execute(
+            "INSERT INTO memory_search (record_id, record_kind, content) VALUES (?1, 'entity', ?2)",
+            params![id, name],
+        )
+        .map_err(storage_error)?;
+    Ok(id)
+}
+
+fn insert_statement(
+    transaction: &Transaction<'_>,
+    input: StatementInput,
+) -> Result<String, MemoryError> {
+    validate_text("property", &input.property, 256)?;
+    if input.value_text.is_some() == input.value_entity_id.is_some() {
+        return Err(MemoryError::InvalidInput(
+            "provide exactly one of value_text or value_entity_id".into(),
+        ));
+    }
+    if let Some(value) = &input.value_text {
+        validate_text("value_text", value, 1_000_000)?;
+    }
+    if !input.confidence.is_finite() || !(0.0..=1.0).contains(&input.confidence) {
+        return Err(MemoryError::InvalidInput(
+            "confidence must be between 0 and 1".into(),
+        ));
+    }
+
+    require_id(transaction, "entities", &input.subject_id)?;
+    require_id(transaction, "sources", &input.source_id)?;
+    if let Some(entity_id) = &input.value_entity_id {
+        require_id(transaction, "entities", entity_id)?;
+    }
+
+    let id = uuid_v7(transaction)?;
+    let recorded_at_ms = now_ms()?;
+    transaction
+        .execute(
+            "INSERT INTO statements
+                    (id, subject_id, property, value_text, value_entity_id, source_id,
+                     confidence, recorded_at_ms, valid_from_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                id,
+                input.subject_id,
+                input.property,
+                input.value_text,
+                input.value_entity_id,
+                input.source_id,
+                input.confidence,
+                recorded_at_ms,
+                input.valid_from_ms
+            ],
+        )
+        .map_err(storage_error)?;
+    transaction
+        .execute(
+            "INSERT INTO statement_evidence (statement_id, source_id) VALUES (?1, ?2)",
+            params![id, input.source_id],
+        )
+        .map_err(storage_error)?;
+    let indexed_content = statement_search_text(
+        transaction,
+        &input.subject_id,
+        &input.property,
+        input.value_text.as_deref(),
+        input.value_entity_id.as_deref(),
+    )?;
+    transaction
+        .execute(
+            "INSERT INTO memory_search (record_id, record_kind, content)
+                 VALUES (?1, 'statement', ?2)",
+            params![id, indexed_content],
+        )
+        .map_err(storage_error)?;
+    Ok(id)
+}
+
+#[uniffi::export]
+impl MemoryStore {
     pub fn recall(&self, query: String, limit: u32) -> Result<Vec<RecallResult>, MemoryError> {
+        self.search(query, limit, false)
+    }
+
+    pub fn search(
+        &self,
+        query: String,
+        limit: u32,
+        include_archived: bool,
+    ) -> Result<Vec<RecallResult>, MemoryError> {
+        self.ranked_search(query, limit, include_archived, None)
+    }
+
+    pub fn ranked_search(
+        &self,
+        query: String,
+        limit: u32,
+        include_archived: bool,
+        embedding: Option<QueryEmbedding>,
+    ) -> Result<Vec<RecallResult>, MemoryError> {
         validate_text("query", &query, 1_000)?;
         validate_limit(limit)?;
         let match_query = fts_match_query(&query)?;
 
         let connection = self.lock()?;
+        let candidate_limit = (limit * 2).min(100);
         let mut statement = connection
             .prepare(
                 "SELECT search.record_id, search.record_kind
                  FROM memory_search AS search
                  LEFT JOIN statement_corrections AS correction
                    ON search.record_kind = 'statement' AND correction.statement_id = search.record_id
+                 LEFT JOIN visible_statements AS claim
+                   ON search.record_kind = 'statement' AND claim.id = search.record_id
+                 LEFT JOIN extracted_entities AS derived
+                   ON search.record_kind = 'entity' AND derived.id = search.record_id
+                 LEFT JOIN capture_metadata AS metadata
+                   ON metadata.source_id = COALESCE(claim.source_id, derived.source_id, search.record_id)
                  WHERE memory_search MATCH ?1 AND COALESCE(correction.rejected, 0) = 0
+                   AND (?3 OR metadata.archive_at_ms IS NULL OR metadata.archive_at_ms > ?4)
                    AND (
                        (search.record_kind = 'source' AND EXISTS (
                             SELECT 1 FROM visible_sources WHERE id = search.record_id))
                     OR (search.record_kind = 'entity' AND EXISTS (
                             SELECT 1 FROM visible_entities WHERE id = search.record_id))
-                    OR (search.record_kind = 'statement' AND EXISTS (
-                            SELECT 1 FROM visible_statements WHERE id = search.record_id))
+                    OR (search.record_kind = 'statement' AND claim.id IS NOT NULL)
                    )
-                 ORDER BY rank, search.record_id
+                 ORDER BY rank, search.record_id DESC
                  LIMIT ?2",
             )
             .map_err(storage_error)?;
         let matches = statement
-            .query_map(params![match_query, limit], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
+            .query_map(
+                params![match_query, candidate_limit, include_archived, now_ms()?],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .map_err(storage_error)?
+            .collect::<Result<Vec<_>, _>>()
             .map_err(storage_error)?;
+        let linked = semantic::graph_sources(
+            &connection,
+            &match_query,
+            2,
+            candidate_limit,
+            1_000_000,
+            include_archived,
+        )?;
+        let similar = if let Some(embedding) = embedding {
+            semantic::similar_sources(
+                &connection,
+                embedding,
+                2,
+                candidate_limit as usize,
+                1_000_000,
+                include_archived,
+            )?
+        } else {
+            Vec::new()
+        };
+        let kinds = matches
+            .iter()
+            .map(|(id, kind)| (id.as_str(), kind.as_str()))
+            .collect::<std::collections::HashMap<_, _>>();
+        let ranked = semantic::fuse(
+            matches.iter().map(|(id, _)| id.clone()).collect(),
+            linked,
+            similar,
+        );
         let mut results = Vec::new();
-        for result in matches {
-            let (id, kind) = result.map_err(storage_error)?;
-            if let Some(item) = load_recall_result(&connection, &id, &kind)? {
+        for id in ranked.into_iter().take(limit as usize) {
+            let kind = kinds.get(id.as_str()).copied().unwrap_or("source");
+            if let Some(item) = load_recall_result(&connection, &id, kind)? {
                 results.push(item);
             }
         }
         Ok(results)
+    }
+
+    pub fn source(&self, id: String) -> Result<RecallResult, MemoryError> {
+        let connection = self.lock()?;
+        load_recall_result(&connection, &id, "source")?
+            .ok_or_else(|| MemoryError::NotFound(format!("source {id}")))
     }
 
     pub fn timeline(
@@ -319,7 +417,31 @@ impl MemoryStore {
         end_ms: Option<i64>,
         limit: u32,
     ) -> Result<Vec<RecallResult>, MemoryError> {
+        self.filtered_timeline(start_ms, end_ms, None, limit)
+    }
+
+    pub fn filtered_timeline(
+        &self,
+        start_ms: Option<i64>,
+        end_ms: Option<i64>,
+        entity_id: Option<String>,
+        limit: u32,
+    ) -> Result<Vec<RecallResult>, MemoryError> {
+        self.scoped_timeline(start_ms, end_ms, entity_id, None, limit)
+    }
+
+    pub fn scoped_timeline(
+        &self,
+        start_ms: Option<i64>,
+        end_ms: Option<i64>,
+        entity_id: Option<String>,
+        scope: Option<String>,
+        limit: u32,
+    ) -> Result<Vec<RecallResult>, MemoryError> {
         validate_limit(limit)?;
+        if let Some(value) = &scope {
+            validate_text("scope", value, 256)?;
+        }
         if matches!((start_ms, end_ms), (Some(start), Some(end)) if start > end) {
             return Err(MemoryError::InvalidInput(
                 "start_ms must not be later than end_ms".into(),
@@ -327,20 +449,34 @@ impl MemoryStore {
         }
 
         let connection = self.lock()?;
+        if let Some(id) = &entity_id {
+            require_id(&connection, "entities", id)?;
+        }
         let mut statement = connection
             .prepare(
-                "SELECT id
-                 FROM visible_sources
-                 WHERE (?1 IS NULL OR occurred_at_ms >= ?1)
-                   AND (?2 IS NULL OR occurred_at_ms <= ?2)
+                "SELECT source.id
+                 FROM visible_sources AS source LEFT JOIN source_context_details AS details ON details.source_id = source.id
+                 WHERE (?1 IS NULL OR CASE
+                     WHEN details.end_ms IS NOT NULL THEN details.end_ms > ?1
+                     WHEN details.precision = 'range' THEN 1
+                     ELSE COALESCE(source.occurred_at_ms, source.recorded_at_ms) >= ?1 END)
+                   AND (?2 IS NULL OR CASE WHEN details.precision = 'range' AND source.occurred_at_ms IS NULL THEN 1
+                     ELSE COALESCE(source.occurred_at_ms, source.recorded_at_ms) <= ?2 END)
+                   AND (?4 IS NULL OR details.place_id = ?4 OR EXISTS (
+                       SELECT 1 FROM visible_statements AS claim
+                       JOIN statement_evidence AS evidence ON evidence.statement_id = claim.id
+                       WHERE evidence.source_id = source.id AND ?4 IN (claim.subject_id, claim.value_entity_id)
+                   ))
+                   AND (?5 IS NULL OR EXISTS (
+                       SELECT 1 FROM source_scopes AS scopes WHERE scopes.source_id = source.id AND scopes.scope = ?5
+                   ))
                  ORDER BY CASE WHEN occurred_at_ms IS NULL THEN 1 ELSE 0 END,
-                          occurred_at_ms DESC,
-                          recorded_at_ms DESC, id
+                          occurred_at_ms DESC, recorded_at_ms DESC, source.id
                  LIMIT ?3",
             )
             .map_err(storage_error)?;
         let ids = statement
-            .query_map(params![start_ms, end_ms, limit], |row| {
+            .query_map(params![start_ms, end_ms, limit, entity_id, scope], |row| {
                 row.get::<_, String>(0)
             })
             .map_err(storage_error)?
@@ -364,13 +500,14 @@ impl MemoryStore {
         let connection = self.lock()?;
         require_id(&connection, "entities", &entity_id)?;
         let mut statement = connection
-            .prepare(
-                "SELECT id
+            .prepare(&format!(
+                "{} SELECT id
                  FROM visible_statements
-                 WHERE subject_id = ?1 OR value_entity_id = ?1
+                 WHERE subject_id IN (SELECT id FROM identities) OR value_entity_id IN (SELECT id FROM identities)
                  ORDER BY recorded_at_ms DESC, id
                  LIMIT ?2",
-            )
+                 identity::GROUP_CTE,
+            ))
             .map_err(storage_error)?;
         let ids = statement
             .query_map(params![entity_id, limit], |row| row.get::<_, String>(0))
@@ -394,60 +531,144 @@ impl MemoryStore {
         replacement_id: String,
         correction: Correction,
     ) -> Result<(), MemoryError> {
-        if statement_id == replacement_id {
-            return Err(MemoryError::InvalidInput(
-                "a claim cannot replace itself".into(),
-            ));
-        }
         let mut connection = self.lock()?;
         let transaction = connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(storage_error)?;
-        let old = claim_slot(&transaction, &statement_id)?;
-        let replacement = claim_slot(&transaction, &replacement_id)?;
-        if (old.0, old.1) != (replacement.0, replacement.1) {
-            return Err(MemoryError::InvalidInput(
-                "replacement must concern the same subject and property".into(),
-            ));
-        }
-        let (rejected, valid_until_ms) = match correction {
-            Correction::Mistake => (true, None),
-            Correction::WorldChanged { valid_until_ms }
-                if old.2.is_none_or(|start| start < valid_until_ms)
-                    && replacement.2 == Some(valid_until_ms) =>
-            {
-                (false, Some(valid_until_ms))
-            }
-            Correction::WorldChanged { .. } => {
-                return Err(MemoryError::InvalidInput(
-                    "the change must follow the old start and equal the replacement start".into(),
-                ));
-            }
-        };
-        let existing: bool = transaction
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM statement_corrections
-                               WHERE statement_id IN (?1, ?2))",
-                params![statement_id, replacement_id],
-                |row| row.get(0),
-            )
-            .map_err(storage_error)?;
-        if existing {
-            return Err(MemoryError::InvalidInput(
-                "both claims must be uncorrected; correct the latest replacement instead".into(),
-            ));
-        }
-        transaction
-            .execute(
-                "INSERT INTO statement_corrections
-                    (statement_id, replacement_id, rejected, valid_until_ms)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![statement_id, replacement_id, rejected, valid_until_ms],
-            )
-            .map_err(storage_error)?;
+        apply_correction(&transaction, &statement_id, &replacement_id, correction)?;
         transaction.commit().map_err(storage_error)
     }
 
+    pub fn replace_statement(
+        &self,
+        statement_id: String,
+        replacement: StatementInput,
+        correction: Correction,
+    ) -> Result<String, MemoryError> {
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(storage_error)?;
+        let id = insert_statement(&transaction, replacement)?;
+        apply_correction(&transaction, &statement_id, &id, correction)?;
+        transaction.commit().map_err(storage_error)?;
+        Ok(id)
+    }
+
+    pub fn replace_text_statement(
+        &self,
+        statement_id: String,
+        value: String,
+        source_id: String,
+        correction: Correction,
+    ) -> Result<String, MemoryError> {
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(storage_error)?;
+        let (subject_id, property, previous_start, plain_text) = transaction
+            .query_row(
+                "SELECT subject_id, property, valid_from_ms, value_text IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM typed_claims WHERE statement_id = claim.id)
+                 FROM visible_statements AS claim WHERE id = ?1",
+                [&statement_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get::<_, bool>(3)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(storage_error)?
+            .ok_or_else(|| MemoryError::NotFound("statement is unavailable".into()))?;
+        if !plain_text {
+            return Err(MemoryError::InvalidInput(
+                "only an untyped text statement can be corrected this way".into(),
+            ));
+        }
+        let valid_from_ms = match correction {
+            Correction::Mistake => previous_start,
+            Correction::WorldChanged { valid_until_ms } => Some(valid_until_ms),
+        };
+        let id = insert_statement(
+            &transaction,
+            StatementInput {
+                subject_id,
+                property,
+                value_text: Some(value),
+                value_entity_id: None,
+                source_id,
+                confidence: 1.0,
+                valid_from_ms,
+            },
+        )?;
+        apply_correction(&transaction, &statement_id, &id, correction)?;
+        transaction.commit().map_err(storage_error)?;
+        Ok(id)
+    }
+}
+
+fn apply_correction(
+    transaction: &Transaction<'_>,
+    statement_id: &str,
+    replacement_id: &str,
+    correction: Correction,
+) -> Result<(), MemoryError> {
+    if statement_id == replacement_id {
+        return Err(MemoryError::InvalidInput(
+            "a claim cannot replace itself".into(),
+        ));
+    }
+    let old = claim_slot(transaction, statement_id)?;
+    let replacement = claim_slot(transaction, replacement_id)?;
+    if (old.0, old.1) != (replacement.0, replacement.1) {
+        return Err(MemoryError::InvalidInput(
+            "replacement must concern the same subject and property".into(),
+        ));
+    }
+    let (rejected, valid_until_ms) = match correction {
+        Correction::Mistake => (true, None),
+        Correction::WorldChanged { valid_until_ms }
+            if old.2.is_none_or(|start| start < valid_until_ms)
+                && replacement.2 == Some(valid_until_ms) =>
+        {
+            (false, Some(valid_until_ms))
+        }
+        Correction::WorldChanged { .. } => {
+            return Err(MemoryError::InvalidInput(
+                "the change must follow the old start and equal the replacement start".into(),
+            ));
+        }
+    };
+    let existing: bool = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM statement_corrections
+                               WHERE statement_id IN (?1, ?2))",
+            params![statement_id, replacement_id],
+            |row| row.get(0),
+        )
+        .map_err(storage_error)?;
+    if existing {
+        return Err(MemoryError::InvalidInput(
+            "both claims must be uncorrected; correct the latest replacement instead".into(),
+        ));
+    }
+    transaction
+        .execute(
+            "INSERT INTO statement_corrections
+                    (statement_id, replacement_id, rejected, valid_until_ms)
+                 VALUES (?1, ?2, ?3, ?4)",
+            params![statement_id, replacement_id, rejected, valid_until_ms],
+        )
+        .map_err(storage_error)?;
+    Ok(())
+}
+
+#[uniffi::export]
+impl MemoryStore {
     pub fn belief_at(
         &self,
         entity_id: String,
@@ -458,17 +679,21 @@ impl MemoryStore {
         let connection = self.lock()?;
         require_id(&connection, "entities", &entity_id)?;
         let mut statement = connection
-            .prepare(
-                "SELECT claim.id
+            .prepare(&format!(
+                "{} SELECT claim.id
                  FROM visible_statements AS claim
                  LEFT JOIN statement_corrections AS correction ON correction.statement_id = claim.id
-                 WHERE claim.subject_id = ?1
+                 LEFT JOIN extraction_provenance AS extracted ON extracted.statement_id = claim.id
+                 LEFT JOIN typed_claims AS typed ON typed.statement_id = claim.id
+                 WHERE claim.subject_id IN (SELECT id FROM identities)
                    AND (claim.valid_from_ms IS NULL OR claim.valid_from_ms <= ?2)
                    AND COALESCE(correction.rejected, 0) = 0
                    AND (correction.valid_until_ms IS NULL OR ?2 < correction.valid_until_ms)
-                 ORDER BY claim.confidence DESC, claim.recorded_at_ms DESC, claim.id
+                   AND (typed.valid_end_ms IS NULL OR ?2 < typed.valid_end_ms)
+                 ORDER BY extracted.statement_id IS NULL DESC, claim.confidence DESC, claim.recorded_at_ms DESC, claim.id
                  LIMIT ?3",
-            )
+                 identity::GROUP_CTE,
+            ))
             .map_err(storage_error)?;
         let rows = statement
             .query_map(params![entity_id, at_ms, limit], |row| {
@@ -494,6 +719,14 @@ impl MemoryStore {
 
 fn initialize(connection: &Connection) -> Result<(), MemoryError> {
     let transaction = connection.unchecked_transaction().map_err(storage_error)?;
+    let version = transaction
+        .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+        .map_err(storage_error)?;
+    if version > 1 {
+        return Err(MemoryError::Storage(
+            "this memory store needs a newer Lorespan version".into(),
+        ));
+    }
     transaction
         .execute_batch(
             "CREATE TABLE IF NOT EXISTS sources (
@@ -552,10 +785,33 @@ fn initialize(connection: &Connection) -> Result<(), MemoryError> {
         .execute_batch(triggers::SCHEMA)
         .map_err(storage_error)?;
     transaction
+        .execute_batch(capture::SCHEMA)
+        .map_err(storage_error)?;
+    if version == 0 {
+        transaction
+            .execute_batch("DROP VIEW IF EXISTS hidden_records;")
+            .map_err(storage_error)?;
+    }
+    transaction
         .execute_batch(forgetting::SCHEMA)
         .map_err(storage_error)?;
     transaction
         .execute_batch(briefing::SCHEMA)
+        .map_err(storage_error)?;
+    transaction
+        .execute_batch(semantic::SCHEMA)
+        .map_err(storage_error)?;
+    transaction
+        .execute_batch(identity::SCHEMA)
+        .map_err(storage_error)?;
+    transaction
+        .execute_batch(retention::SCHEMA)
+        .map_err(storage_error)?;
+    transaction
+        .execute_batch(envelope::SCHEMA)
+        .map_err(storage_error)?;
+    transaction
+        .execute_batch(claims::SCHEMA)
         .map_err(storage_error)?;
     let legacy_correction_fk: bool = transaction
         .query_row(
@@ -580,6 +836,11 @@ fn initialize(connection: &Connection) -> Result<(), MemoryError> {
                  INSERT INTO statement_corrections SELECT * FROM old_statement_corrections;
                  DROP TABLE old_statement_corrections;",
             )
+            .map_err(storage_error)?;
+    }
+    if version == 0 {
+        transaction
+            .pragma_update(None, "user_version", 1)
             .map_err(storage_error)?;
     }
     transaction.commit().map_err(storage_error)

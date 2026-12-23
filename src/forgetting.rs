@@ -25,12 +25,15 @@ CREATE TABLE IF NOT EXISTS source_derivation (
     PRIMARY KEY (output_id, input_id)
 );
 CREATE INDEX IF NOT EXISTS source_derivation_input ON source_derivation(input_id);
+CREATE VIEW IF NOT EXISTS memory_dependents AS
+    SELECT output_id AS output, input_id AS input FROM source_derivation
+    UNION ALL SELECT id, source_id FROM extracted_entities;
 CREATE VIEW IF NOT EXISTS hidden_records AS
     WITH RECURSIVE hidden(id) AS (
         SELECT targets.record_id FROM forget_targets AS targets
         JOIN forget_requests AS requests ON requests.id = targets.request_id
         WHERE requests.undone_at_ms IS NULL
-        UNION SELECT output_id FROM source_derivation JOIN hidden ON input_id = hidden.id
+        UNION SELECT output FROM memory_dependents JOIN hidden ON input = hidden.id
     ) SELECT id AS record_id FROM hidden;
 CREATE VIEW IF NOT EXISTS visible_sources AS
     SELECT * FROM sources WHERE NOT EXISTS (
@@ -64,6 +67,7 @@ pub enum ForgetTarget {
     Statement { id: String },
     Source { id: String },
     Entity { id: String },
+    Topic { id: String },
     TimeRange { start_ms: i64, end_ms: i64 },
 }
 
@@ -82,6 +86,18 @@ impl MemoryStore {
             .map_err(storage_error)?;
         let id = uuid_v7(&transaction)?;
         let undo_until_ms = now_ms()? + UNDO_MS;
+        if let ForgetTarget::Topic { id } = &target {
+            let topic: bool = transaction
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM visible_entities WHERE id = ?1 AND kind = 'topic')",
+                    [id],
+                    |row| row.get(0),
+                )
+                .map_err(storage_error)?;
+            if !topic {
+                return Err(MemoryError::NotFound("topic entity is unavailable".into()));
+            }
+        }
         transaction
             .execute(
                 "INSERT INTO forget_requests (id, undo_until_ms) VALUES (?1, ?2)",
@@ -97,20 +113,29 @@ impl MemoryStore {
                 "INSERT INTO forget_targets SELECT ?1, id FROM sources WHERE id = ?2",
                 params![id, record],
             ),
-            ForgetTarget::Entity { id: record } => transaction.execute(
-                "INSERT INTO forget_targets
-                 SELECT ?1, id FROM entities WHERE id = ?2
+            ForgetTarget::Entity { id: record } | ForgetTarget::Topic { id: record } => transaction
+                .execute(
+                    &format!("INSERT INTO forget_targets {}
+                 SELECT ?2, entities.id FROM entities JOIN identities ON identities.id = entities.id
                  UNION
-                 SELECT ?1, evidence.source_id FROM statements AS claim
+                 SELECT ?2, evidence.source_id FROM statements AS claim
                  JOIN statement_evidence AS evidence ON evidence.statement_id = claim.id
-                 WHERE claim.subject_id = ?2 OR claim.value_entity_id = ?2",
-                params![id, record],
-            ),
+                 WHERE claim.subject_id IN (SELECT id FROM identities) OR claim.value_entity_id IN (SELECT id FROM identities)
+                 UNION SELECT ?2, source_id FROM source_context_details WHERE place_id IN (SELECT id FROM identities)",
+                 crate::identity::GROUP_CTE),
+                    params![record, id],
+                ),
             ForgetTarget::TimeRange { start_ms, end_ms } if start_ms <= end_ms => transaction
                 .execute(
                     "INSERT INTO forget_targets
-                 SELECT ?1, id FROM sources
-                 WHERE COALESCE(occurred_at_ms, recorded_at_ms) BETWEEN ?2 AND ?3",
+                 SELECT ?1, source.id FROM sources AS source
+                 LEFT JOIN source_context_details AS details ON details.source_id = source.id
+                 WHERE (CASE
+                     WHEN details.end_ms IS NOT NULL THEN details.end_ms > ?2
+                     WHEN details.precision = 'range' THEN 1
+                     ELSE COALESCE(source.occurred_at_ms, source.recorded_at_ms) >= ?2 END)
+                   AND (CASE WHEN details.precision = 'range' AND source.occurred_at_ms IS NULL THEN 1
+                     ELSE COALESCE(source.occurred_at_ms, source.recorded_at_ms) <= ?3 END)",
                     params![id, start_ms, end_ms],
                 ),
             ForgetTarget::TimeRange { .. } => {
@@ -215,7 +240,7 @@ impl MemoryStore {
              INSERT OR IGNORE INTO erase_records
              WITH RECURSIVE dependent(id) AS (
                  SELECT id FROM erase_records
-                 UNION SELECT output_id FROM source_derivation JOIN dependent ON input_id = dependent.id
+                 UNION SELECT output FROM memory_dependents JOIN dependent ON input = dependent.id
              ) SELECT id FROM dependent;
              INSERT OR IGNORE INTO erase_records
              SELECT id FROM statements AS claim
@@ -233,6 +258,8 @@ impl MemoryStore {
                  SELECT MIN(source_id) FROM statement_evidence
                  WHERE statement_id = claim.id AND source_id NOT IN (SELECT id FROM erase_records)
              ) WHERE source_id IN (SELECT id FROM erase_records);
+             INSERT OR IGNORE INTO forgotten_fingerprints
+                 SELECT fingerprint FROM source_fingerprints WHERE source_id IN (SELECT id FROM erase_records);
              DELETE FROM sources WHERE id IN (SELECT id FROM erase_records);
              DELETE FROM entities WHERE id IN (SELECT id FROM erase_records);
              INSERT OR IGNORE INTO erased_requests SELECT id FROM erase_requests;",

@@ -4,10 +4,10 @@ Lorespan is an independent, local-first memory library. Roscoe is its first
 planned consumer; other applications may use it without becoming part of
 Lorespan.
 
-The initial implementation is an early checkpoint, not a complete memory
-system. It stores source records, entities and source-backed statements in a
-local SQLite database, indexes their text with FTS5, and exposes the Rust API
-through UniFFI.
+Lorespan stores original sources separately from entities and timed,
+evidence-backed statements. It uses bundled SQLite with FTS5 and exports
+memory operations through Rust and UniFFI. It does not call models or other
+services. The API and on-disk schema are still in development.
 
 ## Requirements
 
@@ -25,24 +25,37 @@ python3 tests/python_binding_roundtrip.py
 
 The Python check builds the native library, generates a Python binding into
 `target/`, then persists and recalls a source-backed claim across reopening the
-database.
+database. The desktop CI matrix runs the check on macOS, Windows and Linux.
+On macOS it also compiles and runs the same persistence check through Swift.
 
-## Current limits
+## Local operations
 
-- The local record shape and operations are still evolving.
-- Keyword recall, source timelines, entity history, time-based belief and
-  correction are available. Semantic recall is not implemented.
-- Forget requests hide records and their dependent summary text immediately
-  and permit undo for 24 hours. Erasure removes expired records and their
-  FTS entries from the managed database while preserving independent evidence.
-  This does not erase backups, snapshots or external copies.
-- Time and exact-event reminders have a durable pending queue. Consumers must
-  deliver using the reminder ID as their idempotency key before acknowledging.
-- Source briefings enforce sensitivity and track possible external disclosure.
-  A consumer must schedule extraction, generate or rebuild summaries, and
-  connect reminder delivery. Those services are not part of this library.
-- Cloud storage, synchronization, tiering and agent integrations are out of
-  scope for the first local implementation.
+- Capture includes replay IDs, provenance, source scopes and time precision.
+  Consumers can define versioned kinds with typed properties, attach
+  qualifiers, and confirm or separate identity links without merging records.
+- Recall combines FTS5, links to statement evidence, and optional
+  caller-supplied embeddings. Owner timeline queries can filter by time,
+  entity or scope. The vector scan is bounded to the 2,000 most recent
+  eligible indexed sources for that model; it is not a vector database.
+- The store queues capture for extraction, tracks summary inputs, and
+  preserves history when claims are corrected. Consumers supply the models,
+  decide what to submit, and schedule background work.
+- Time and exact-event reminders stay pending across restarts. Deliver using
+  the reminder ID as the idempotency key, then acknowledge it. When a reminder
+  has source evidence, hiding or erasing the source also affects its delivery.
+- Source briefings enforce sensitivity. Explicit, selected disclosure records
+  a possible delivery before returning content; the store cannot verify what
+  the consumer ultimately transmits. Secret sources are never disclosed.
+- Retention can archive or erase by time or named condition. Forgetting hides
+  records immediately with a 24-hour undo period. Erasure removes managed
+  records and index entries, not backups, snapshots or external copies.
+  Consumers may provide keyed capture fingerprints to block exact content
+  from being automatically re-admitted; this does not detect paraphrases.
+
+Cloud storage, synchronization, storage tiering and agent orchestration are
+not part of this local implementation. Swift and Kotlin use the same UniFFI
+API; generating bindings is not a substitute for validating native packages
+on their target platforms.
 
 ## License
 

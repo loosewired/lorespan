@@ -1,6 +1,9 @@
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
-use crate::{MemoryError, MemoryStore, storage_error, uuid_v7, validate_limit, validate_text};
+use crate::{
+    MemoryError, MemoryStore, insert_source, now_ms, require_id, storage_error, uuid_v7,
+    validate_limit, validate_text,
+};
 
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS reminders (
@@ -16,6 +19,17 @@ CREATE INDEX IF NOT EXISTS reminders_due ON reminders(due_at_ms)
     WHERE matched_at_ms IS NULL AND due_at_ms IS NOT NULL;
 CREATE INDEX IF NOT EXISTS reminders_event ON reminders(event_key)
     WHERE matched_at_ms IS NULL AND event_key IS NOT NULL;
+CREATE TABLE IF NOT EXISTS reminder_sources (
+    reminder_id TEXT PRIMARY KEY NOT NULL REFERENCES reminders(id) ON DELETE CASCADE,
+    source_id TEXT NOT NULL REFERENCES sources(id)
+);
+CREATE INDEX IF NOT EXISTS reminder_sources_by_source ON reminder_sources(source_id);
+CREATE TRIGGER IF NOT EXISTS erase_linked_reminders BEFORE DELETE ON sources
+BEGIN
+    DELETE FROM reminders WHERE id IN (
+        SELECT reminder_id FROM reminder_sources WHERE source_id = OLD.id
+    );
+END;
 CREATE TABLE IF NOT EXISTS reminder_events (
     id TEXT PRIMARY KEY NOT NULL,
     event_key TEXT NOT NULL,
@@ -33,6 +47,13 @@ pub struct ReadyReminder {
     pub id: String,
     pub message: String,
     pub matched_at_ms: i64,
+    pub source_id: Option<String>,
+}
+
+#[derive(uniffi::Record)]
+pub struct SavedReminder {
+    pub id: String,
+    pub source_id: String,
 }
 
 #[uniffi::export]
@@ -42,23 +63,51 @@ impl MemoryStore {
         message: String,
         trigger: ReminderTrigger,
     ) -> Result<String, MemoryError> {
-        validate_text("message", &message, 4_000)?;
-        let (due_at_ms, event_key) = match trigger {
-            ReminderTrigger::Time { due_at_ms } => (Some(due_at_ms), None),
-            ReminderTrigger::Event { key } => {
-                validate_text("event key", &key, 256)?;
-                (None, Some(key))
+        let connection = self.lock()?;
+        insert_reminder(&connection, &message, trigger)
+    }
+
+    pub fn schedule_owned_reminder(
+        &self,
+        message: String,
+        trigger: ReminderTrigger,
+        source_id: Option<String>,
+    ) -> Result<SavedReminder, MemoryError> {
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_error)?;
+        let id = insert_reminder(&transaction, &message, trigger)?;
+        let source_id = match source_id {
+            Some(source_id) => {
+                require_id(&transaction, "sources", &source_id)?;
+                source_id
+            }
+            None => {
+                let source_id = insert_source(
+                    &transaction,
+                    &message,
+                    "reminder",
+                    Some("user"),
+                    Some(now_ms()?),
+                )?;
+                transaction
+                    .execute(
+                        "INSERT INTO source_sensitivity (source_id, level) VALUES (?1, 1)",
+                        [&source_id],
+                    )
+                    .map_err(storage_error)?;
+                source_id
             }
         };
-        let connection = self.lock()?;
-        let id = uuid_v7(&connection)?;
-        connection
+        transaction
             .execute(
-                "INSERT INTO reminders (id, message, due_at_ms, event_key) VALUES (?1, ?2, ?3, ?4)",
-                params![id, message, due_at_ms, event_key],
+                "INSERT INTO reminder_sources (reminder_id, source_id) VALUES (?1, ?2)",
+                params![id, source_id],
             )
             .map_err(storage_error)?;
-        Ok(id)
+        transaction.commit().map_err(storage_error)?;
+        Ok(SavedReminder { id, source_id })
     }
 
     pub fn match_reminder_event(
@@ -117,27 +166,24 @@ impl MemoryStore {
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage_error)?;
-        transaction
-            .execute(
-                "UPDATE reminders SET matched_at_ms = due_at_ms
-                 WHERE due_at_ms <= ?1 AND matched_at_ms IS NULL",
-                [now_ms],
-            )
-            .map_err(storage_error)?;
+        advance_clock(&transaction, now_ms)?;
         let pending = {
             let mut query = transaction
                 .prepare(
-                    "SELECT id, message, matched_at_ms FROM reminders
-                     WHERE matched_at_ms IS NOT NULL AND acknowledged_at_ms IS NULL
-                     ORDER BY matched_at_ms, id LIMIT ?1",
+                    "SELECT reminder.id, reminder.message, reminder.matched_at_ms, link.source_id
+                     FROM reminders AS reminder LEFT JOIN reminder_sources AS link ON link.reminder_id = reminder.id
+                     WHERE matched_at_ms <= ?1 AND acknowledged_at_ms IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM hidden_records WHERE record_id = link.source_id)
+                     ORDER BY matched_at_ms, reminder.id LIMIT ?2",
                 )
                 .map_err(storage_error)?;
             query
-                .query_map([limit], |row| {
+                .query_map(params![now_ms, limit], |row| {
                     Ok(ReadyReminder {
                         id: row.get(0)?,
                         message: row.get(1)?,
                         matched_at_ms: row.get(2)?,
+                        source_id: row.get(3)?,
                     })
                 })
                 .map_err(storage_error)?
@@ -148,11 +194,19 @@ impl MemoryStore {
         Ok(pending)
     }
 
+    pub fn advance_reminder_clock(&self, now_ms: i64) -> Result<u64, MemoryError> {
+        let connection = self.lock()?;
+        advance_clock(&connection, now_ms)
+    }
+
     pub fn acknowledge_reminder(&self, id: String, at_ms: i64) -> Result<(), MemoryError> {
         let connection = self.lock()?;
         let matched_at = connection
             .query_row(
-                "SELECT matched_at_ms FROM reminders WHERE id = ?1",
+                "SELECT matched_at_ms FROM reminders WHERE id = ?1 AND NOT EXISTS (
+                    SELECT 1 FROM reminder_sources JOIN hidden_records ON record_id = source_id
+                    WHERE reminder_id = ?1
+                 )",
                 [&id],
                 |row| row.get::<_, Option<i64>>(0),
             )
@@ -173,6 +227,40 @@ impl MemoryStore {
             .map_err(storage_error)?;
         Ok(())
     }
+}
+
+fn insert_reminder(
+    connection: &rusqlite::Connection,
+    message: &str,
+    trigger: ReminderTrigger,
+) -> Result<String, MemoryError> {
+    validate_text("message", message, 4_000)?;
+    let (due_at_ms, event_key) = match trigger {
+        ReminderTrigger::Time { due_at_ms } => (Some(due_at_ms), None),
+        ReminderTrigger::Event { key } => {
+            validate_text("event key", &key, 256)?;
+            (None, Some(key))
+        }
+    };
+    let id = uuid_v7(connection)?;
+    connection
+        .execute(
+            "INSERT INTO reminders (id, message, due_at_ms, event_key) VALUES (?1, ?2, ?3, ?4)",
+            params![id, message, due_at_ms, event_key],
+        )
+        .map_err(storage_error)?;
+    Ok(id)
+}
+
+fn advance_clock(connection: &rusqlite::Connection, now_ms: i64) -> Result<u64, MemoryError> {
+    let count = connection
+        .execute(
+            "UPDATE reminders SET matched_at_ms = due_at_ms
+             WHERE due_at_ms <= ?1 AND matched_at_ms IS NULL",
+            [now_ms],
+        )
+        .map_err(storage_error)?;
+    Ok(count as u64)
 }
 
 #[cfg(test)]

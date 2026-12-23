@@ -1,0 +1,35 @@
+name: Check
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  local-memory:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: cargo +stable fmt --check
+      - run: cargo +stable test --locked --all-features
+      - run: cargo +stable clippy --locked --all-targets --all-features -- -D warnings
+      - run: python tests/python_binding_roundtrip.py
+        env:
+          RUSTUP_TOOLCHAIN: stable
+      - name: Swift round trip
+        if: runner.os == 'macOS'
+        run: |
+          cargo +stable run --locked --features bindgen --bin uniffi-bindgen -- \
+            generate --library target/debug/liblorespan.dylib --language swift --out-dir target/swift
+          swiftc -Xcc -fmodule-map-file=target/swift/lorespanFFI.modulemap -I target/swift \
+            -L target/debug -llorespan -Xlinker -rpath -Xlinker "$PWD/target/debug" \
+            target/swift/lorespan.swift tests/swift_binding_roundtrip.swift -o target/swift/roundtrip
+          target/swift/roundtrip
